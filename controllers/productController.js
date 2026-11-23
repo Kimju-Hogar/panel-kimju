@@ -8,6 +8,18 @@ const getProducts = async (req, res) => {
         const { lowStock } = req.query;
         let query = {};
 
+        /**
+         * `?available=1`: solo lo que se puede vender hoy.
+         *
+         * La pantalla de Ventas se traia los 1.090 productos y descartaba en
+         * el navegador los 561 sin stock: 259 KB descargados para tirarlos.
+         * El filtro es identico al que hacia alli.
+         */
+        if (req.query.available === '1') {
+            query.status = 'active';
+            query.stock = { $gt: 0 };
+        }
+
         if (lowStock === 'true') {
             // Find products where stock is less than or equal to minStock
             // and status is active
@@ -17,7 +29,31 @@ const getProducts = async (req, res) => {
             };
         }
 
-        const products = await Product.find(query).lean();
+        /**
+         * La lista no manda los campos que ninguna pantalla pinta.
+         *
+         * Ventas y Productos solo necesitan lo que se ve en la tarjeta o en la
+         * fila. `description`, `images` (las fotos secundarias), `distributor`
+         * y las marcas de tiempo sumaban la mitad de los 702 KB que viajaban
+         * en cada carga, multiplicados por 1.090 productos.
+         *
+         * El formulario de edicion no se queda corto: abre pidiendo el
+         * producto entero con GET /api/products/:id.
+         *
+         * `?full=1` devuelve todo, por si algo lo necesita mas adelante.
+         */
+        const proyeccion = req.query.full === '1'
+            ? {}
+            : {
+                description: 0,
+                images: 0,
+                distributor: 0,
+                createdAt: 0,
+                updatedAt: 0,
+                __v: 0
+            };
+
+        const products = await Product.find(query, proyeccion).lean();
         res.json(products);
     } catch (error) {
         res.status(500).json({ message: error.message });

@@ -1,3 +1,4 @@
+const mongoose = require('mongoose');
 const Sale = require('../models/Sale');
 const Product = require('../models/Product');
 const { normalizePaymentMethod } = require('../config/paymentMethods');
@@ -16,6 +17,45 @@ const variantRequerida = (p) =>
     (p.type === 'hogar' && Array.isArray(p.colors) && p.colors.length > 0);
 
 const nombreVariante = (p) => (p.type === 'calzado' ? 'la talla' : 'el color');
+
+/**
+ * Guarda la venta y el stock de sus productos en una sola transaccion.
+ *
+ * MongoDB solo admite transacciones sobre un replica set. Atlas lo es, que es
+ * donde corre esto en produccion, pero un mongod suelto en el portatil de
+ * alguien no: en ese caso se guarda en secuencia, primero el stock y despues
+ * la venta. No es atomico, pero deja el fallo del lado seguro — si el stock no
+ * se pudo descontar, la venta no llega a existir.
+ */
+const guardarVentaYStock = async (sale, productos) => {
+    let session;
+    try {
+        session = await mongoose.startSession();
+    } catch {
+        session = null;
+    }
+
+    if (session) {
+        try {
+            await session.withTransaction(async () => {
+                for (const p of productos) await p.save({ session });
+                await sale.save({ session });
+            });
+            return;
+        } catch (error) {
+            const sinSoporte =
+                error?.code === 20 ||
+                /Transaction numbers are only allowed|replica set|not supported/i.test(error?.message || '');
+            if (!sinSoporte) throw error;
+            // Sin soporte de transacciones: se sigue por el camino secuencial.
+        } finally {
+            await session.endSession();
+        }
+    }
+
+    for (const p of productos) await p.save();
+    await sale.save();
+};
 
 // @desc    Register a new sale
 // @route   POST /api/sales
@@ -98,9 +138,7 @@ const createSale = async (req, res) => {
             });
         }
 
-        // ─── Phase 3: Save all stock updates IN PARALLEL + create sale ────────
-        const saveProductsPromise = Promise.all(dbProducts.map(p => p.save()));
-
+        // ─── Phase 3: guardar stock y venta, o ninguna de las dos ────────────
         const sale = new Sale({
             products: processedProducts,
             totalAmount,
@@ -113,9 +151,20 @@ const createSale = async (req, res) => {
             createdBy: req.user ? req.user._id : null
         });
 
-        const [, createdSale] = await Promise.all([saveProductsPromise, sale.save()]);
+        /**
+         * Las dos escrituras van juntas.
+         *
+         * Antes corrian en un Promise.all: si el guardado del stock fallaba
+         * pero el de la venta no, la peticion devolvia error y aun asi la
+         * venta quedaba registrada sin descontar nada. Es justo el sintoma de
+         * "registro la venta y el stock no baja", y deja el inventario mal sin
+         * dejar rastro.
+         *
+         * Con una transaccion, o se guarda todo o no se guarda nada.
+         */
+        await guardarVentaYStock(sale, dbProducts);
 
-        res.status(201).json(createdSale);
+        res.status(201).json(sale);
 
     } catch (error) {
         console.error("Error creating sale:", error);
@@ -128,7 +177,13 @@ const createSale = async (req, res) => {
 // @access  Private
 const getSales = async (req, res) => {
     try {
-        const { startDate, endDate, paymentMethod, channel, type, productId } = req.query;
+        const { startDate, endDate, paymentMethod, channel, type, productId, search } = req.query;
+
+        // Paginado. El tope de 500 evita que un `limit` suelto en la URL
+        // vuelva a traerse la tabla entera.
+        const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+        const limit = Math.min(500, Math.max(1, parseInt(req.query.limit, 10) || 50));
+
         let query = {};
 
         if (startDate || endDate) {
@@ -150,7 +205,14 @@ const getSales = async (req, res) => {
         }
         if (channel) query.channel = channel;
         if (productId) {
-            query["products.product"] = productId;
+            // El id se convierte a ObjectId a mano. `find()` lo haria solo
+            // usando el esquema, pero `aggregate()` NO castea nada: con el id
+            // en texto, los totales salian en cero mientras la lista si traia
+            // filas. Deben mirar exactamente lo mismo.
+            if (!mongoose.Types.ObjectId.isValid(productId)) {
+                return res.json({ sales: [], stats: { totalRevenue: 0, totalProfit: 0, count: 0 }, total: 0, page: 1, pages: 1 });
+            }
+            query["products.product"] = new mongoose.Types.ObjectId(productId);
         }
 
         if (type && type !== 'all') {
@@ -159,13 +221,79 @@ const getSales = async (req, res) => {
             query["products.product"] = { $in: productIds };
         }
 
+        // ─── Busqueda ────────────────────────────────────────────────────
+        //
+        // Antes se filtraba en el navegador sobre la lista completa. Al
+        // paginar en el servidor habria quedado reducida a la pagina visible,
+        // asi que se replica aqui sobre todas las ventas. Va dentro de $and
+        // para no pisar el filtro por tipo, que ya usa products.product.
+        if (search) {
+            const rx = new RegExp(escapeRegExp(search), 'i');
+            const alternativas = [
+                { 'customer.name': rx },
+                { paymentMethod: rx },
+                { channel: rx },
+            ];
+
+            const coincidentes = await Product.find({ $or: [{ name: rx }, { sku: rx }] })
+                .select('_id').lean();
+            if (coincidentes.length > 0) {
+                alternativas.push({ 'products.product': { $in: coincidentes.map(p => p._id) } });
+            }
+
+            // "85000" o "85.000" buscan el importe.
+            const comoNumero = Number(search.replace(/[^\d]/g, ''));
+            if (comoNumero > 0) alternativas.push({ totalAmount: comoNumero });
+
+            // "21/11/2026" busca ese dia completo.
+            const partes = search.match(/^(\d{1,2})[\/-](\d{1,2})[\/-](\d{4})$/);
+            if (partes) {
+                const [, d, m, a] = partes;
+                const desde = new Date(Number(a), Number(m) - 1, Number(d), 0, 0, 0, 0);
+                const hasta = new Date(Number(a), Number(m) - 1, Number(d), 23, 59, 59, 999);
+                if (!Number.isNaN(desde.getTime())) alternativas.push({ date: { $gte: desde, $lte: hasta } });
+            }
+
+            query.$and = [...(query.$and || []), { $or: alternativas }];
+        }
+
+        // ─── Totales sobre TODO el filtro, no solo la pagina ─────────────
+        //
+        // Las tarjetas de arriba del informe suman ingresos y ganancia del
+        // periodo entero. Calcularlas en el navegador obligaba a descargar las
+        // 5.719 ventas (4,25 MB) para mostrar 50. Mongo las suma con los
+        // indices que ya existen.
+        const [totales] = await Sale.aggregate([
+            { $match: query },
+            { $group: {
+                _id: null,
+                totalRevenue: { $sum: '$totalAmount' },
+                totalProfit: { $sum: '$totalProfit' },
+                count: { $sum: 1 }
+            } }
+        ]);
+
+        const stats = {
+            totalRevenue: totales?.totalRevenue || 0,
+            totalProfit: totales?.totalProfit || 0,
+            count: totales?.count || 0
+        };
+
         const sales = await Sale.find(query)
             .populate('products.product', 'name sku image type')
             .populate('createdBy', 'name')
             .sort({ date: -1 })
+            .skip((page - 1) * limit)
+            .limit(limit)
             .lean();
 
-        res.json(sales);
+        res.json({
+            sales,
+            stats,
+            total: stats.count,
+            page,
+            pages: Math.max(1, Math.ceil(stats.count / limit))
+        });
     } catch (error) {
         res.status(500).json({ message: error.message });
     }

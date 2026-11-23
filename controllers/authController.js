@@ -1,11 +1,20 @@
 const User = require('../models/User');
 const jwt = require('jsonwebtoken');
 
-// Generate JWT
+/**
+ * Token de sesion SIN caducidad.
+ *
+ * Antes duraba 30 dias. Para un mostrador que entra al panel todos los dias,
+ * eso significa volver a escribir la contrasena cada mes sin ninguna razon
+ * practica: no se pide por seguridad de nadie, solo interrumpe el trabajo.
+ *
+ * La sesion sigue siendo revocable: `protect` carga el usuario desde la base
+ * en cada peticion, asi que al borrar una cuenta su token deja de servir en el
+ * acto, sin esperar a que caduque. Y cambiar JWT_SECRET invalida todos los
+ * tokens a la vez si alguna vez hiciera falta.
+ */
 const generateToken = (id) => {
-    return jwt.sign({ id }, process.env.JWT_SECRET, {
-        expiresIn: '30d',
-    });
+    return jwt.sign({ id }, process.env.JWT_SECRET);
 };
 
 // @desc    Register a new user

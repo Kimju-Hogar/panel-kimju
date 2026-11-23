@@ -7,6 +7,7 @@ require('dotenv').config();
 
 const app = express();
 const { cacheMiddleware, sinCache, clearCache } = require('./utils/cache');
+const { protect } = require('./middleware/authMiddleware');
 
 // Middleware
 app.use(express.json());
@@ -26,17 +27,31 @@ app.use((req, res, next) => {
     next();
 });
 
-// Routes
+// ─── Rutas ───────────────────────────────────────────────────────────────────
+//
+// `protect` se aplica aqui, al montar, y no dentro de cada archivo de rutas.
+// Antes cada router decidia por su cuenta y todos traian un `// TODO: Add
+// middleware` sin cumplir: la API entera quedo abierta sin que se notara. En un
+// solo sitio se ve de un vistazo que es publico y que no, y una ruta nueva
+// nace protegida salvo que se decida lo contrario explicitamente.
+
+// Publicas por necesidad: aqui es donde se consigue el token.
 app.use('/api/auth', require('./routes/authRoutes'));
+
+// Las tiendas reportan sus ventas de servidor a servidor. No hay un usuario
+// detras, asi que no vale un token de sesion: syncController comprueba la
+// cabecera x-sync-secret.
+app.use('/api/sync', require('./routes/syncRoutes'));
+
+// Todo lo demas exige sesion iniciada.
 // Productos y ventas cambian con cada venta (tambien desde las tiendas, que no
 // pasan por este servidor): servir una copia en memoria mostraba stock viejo.
-app.use('/api/products', sinCache, require('./routes/productRoutes'));
-app.use('/api/sales', sinCache, require('./routes/saleRoutes'));
-app.use('/api/upload', require('./routes/uploadRoutes'));
-app.use('/api/categories', cacheMiddleware, require('./routes/categoryRoutes')); // Route registered
-app.use('/api/dashboard', cacheMiddleware, require('./routes/dashboardRoutes')); // Dashboard routes
-app.use('/api/sync', require('./routes/syncRoutes')); // Sync routes
-app.use('/api/finance', cacheMiddleware, require('./routes/financeRoutes')); // Finance module routes
+app.use('/api/products', protect, sinCache, require('./routes/productRoutes'));
+app.use('/api/sales', protect, sinCache, require('./routes/saleRoutes'));
+app.use('/api/upload', protect, require('./routes/uploadRoutes'));
+app.use('/api/categories', protect, cacheMiddleware, require('./routes/categoryRoutes'));
+app.use('/api/dashboard', protect, cacheMiddleware, require('./routes/dashboardRoutes'));
+app.use('/api/finance', protect, cacheMiddleware, require('./routes/financeRoutes'));
 
 // Make uploads folder static
 const fs = require('fs');
