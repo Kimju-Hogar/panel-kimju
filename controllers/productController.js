@@ -42,6 +42,13 @@ const getProducts = async (req, res) => {
          *
          * `?full=1` devuelve todo, por si algo lo necesita mas adelante.
          */
+        // `updatedAt` SI viaja, aunque pese unos bytes mas por fila.
+        //
+        // Es lo que hace posible la guarda de conflicto de updateProduct: sin
+        // el, el navegador no puede decir "edito la version que vi", el
+        // servidor no tiene con que comparar y una correccion de stock hecha
+        // sobre una lista vieja pisa en silencio el descuento de una venta.
+        // Esa guarda llevaba desde noviembre sin poder dispararse nunca.
         const proyeccion = req.query.full === '1'
             ? {}
             : {
@@ -49,7 +56,6 @@ const getProducts = async (req, res) => {
                 images: 0,
                 distributor: 0,
                 createdAt: 0,
-                updatedAt: 0,
                 __v: 0
             };
 
